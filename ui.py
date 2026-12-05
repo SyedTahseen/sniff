@@ -66,8 +66,8 @@ def kb_settings():
 
 def kb_speed():
     return kb(
-        [b(f"{I_SPEED} Default · 1s", "spd:1"), b("🐢 Medium · 3s", "spd:3")],
-        [b("✏️ Custom", "spd:custom")],
+        [b(f"{I_SPEED} Safe · 5s", "spd:5"), b("🐢 Slow · 10s", "spd:10")],
+        [b("🐌 Very slow · 20s", "spd:20"), b("✏️ Custom", "spd:custom")],
         back_row("nav:home"),
     )
 

@@ -89,7 +89,10 @@ dp  = Dispatcher(storage=MemoryStorage())
 
 cancel_flags: dict[int, bool] = {}
 
-CONCURRENCY = max(1, int(os.getenv("CONCURRENCY", "3")))
+# Sniffies enforces a per-account rate limit on new_conversation.
+# Running more than 1 concurrent sender triggers it immediately on message 2.
+# Keep CONCURRENCY=1; speed (delay between sends) is the right knob to use.
+CONCURRENCY = 1
 executor    = ThreadPoolExecutor(max_workers=CONCURRENCY)
 
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
@@ -582,7 +585,7 @@ async def _show_speed(target, state: FSMContext, kind: str):
     await screen(
         target,
         _head(kind, 1, f"{I_SPEED} Choose the delay between messages:")
-        + f"<i>{CONCURRENCY} messages are sent in parallel; the delay applies between batches.</i>",
+        + "<i>Sniffies rate-limits new conversations. The bot enforces a 5s minimum between sends regardless of this setting. 5–10s is safe; lower values will cause 429 errors.</i>",
         kb_speed(), state,
     )
 
@@ -793,7 +796,31 @@ async def _run_broadcast(
                 item = queue.get_nowait()
             except asyncio.QueueEmpty:
                 return
-            ok, detail = await loop.run_in_executor(executor, send, item)
+
+            # Retry up to 4 times on 429 rate-limit with exponential backoff.
+            # Sniffies rate-limits new_conversation per account; hitting it means
+            # we sent too fast — back off and retry rather than counting as failed.
+            ok, detail = False, ""
+            for attempt in range(4):
+                ok, detail = await loop.run_in_executor(executor, send, item)
+                if ok:
+                    break
+                is_429 = "429" in detail
+                if not is_429 or attempt == 3:
+                    break
+                wait = 10 * (2 ** attempt)   # 10s, 20s, 40s
+                log.warning("rate-limited (429), backing off %ds (attempt %d/4)…", wait, attempt + 1)
+                # Update progress so user sees we are paused
+                await edit_msg(
+                    panel[0], panel[1],
+                    _render_progress(head_text, st, total, skipped, started)
+                    + f"\n⏸ <i>Rate limited — waiting {wait}s before retry…</i>",
+                    kb_running(kind),
+                )
+                await asyncio.sleep(wait)
+                if cancel_flags.get(user_id):
+                    return
+
             if ok:
                 on_ok(item)
                 st["success"] += 1
@@ -803,8 +830,12 @@ async def _run_broadcast(
                 log.warning("%s send failed: %s", kind, detail)
             st["done"] += 1
             await progress()
-            if speed > 0 and not queue.empty():
-                await asyncio.sleep(speed)
+            # Always enforce at least 5s between sends regardless of user speed setting.
+            # Sniffies rate-limit window appears to be ~5 req/min on new_conversation.
+            min_delay = 5.0
+            delay = max(speed, min_delay)
+            if not queue.empty():
+                await asyncio.sleep(delay)
 
     async def presence_heartbeat():
         """
