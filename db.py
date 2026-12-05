@@ -57,8 +57,8 @@ def get_headers() -> dict:
     return {
         "User-Agent":           "Dalvik/2.1.0 (Linux; U; Android 16; CPH2691 Build/UKQ1.231108.001)",
         "Accept":               "application/json, text/plain, */*",
-        "Accept-Encoding":      "gzip",
-        "Accept-Language":      "en-US,en;q=0.5",
+        "Accept-Encoding":      "gzip, deflate, br",
+        "Accept-Language":      "en-US,en;q=0.9",
         "Content-Type":         "application/json",
         "Connection":           "Keep-Alive",
         "ngsw-bypass":          "true",

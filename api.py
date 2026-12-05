@@ -18,11 +18,11 @@ except ImportError:
 
 import db
 
-# Correct base URL — real app uses usw.api.sniffies.com (dot-separated, not uswapi)
-BASE_URL     = "https://usw.api.sniffies.com"
-REFRESH_URL  = f"{BASE_URL}/api/refresh"
-CONV_URL     = f"{BASE_URL}/api/conversation/new"
-CONVLIST_URL = f"{BASE_URL}/api/conversations/more"
+# Two different subdomains — confirmed from raw bot sniff:
+# refresh uses usw.api.sniffies.com, messaging uses uswapi2.sniffies.com
+REFRESH_URL  = "https://usw.api.sniffies.com/api/refresh"
+CONV_URL     = "https://uswapi2.sniffies.com/api/conversation/new"
+CONVLIST_URL = "https://uswapi2.sniffies.com/api/conversations/more"
 
 _local = threading.local()
 
