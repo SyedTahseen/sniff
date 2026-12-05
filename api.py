@@ -4,6 +4,7 @@ Uses curl_cffi to impersonate Chrome TLS fingerprint (avoids Cloudflare blocks).
 """
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -17,10 +18,11 @@ except ImportError:
 
 import db
 
-REFRESH_URL   = "https://uswapi2.sniffies.com/api/refresh"
-CONV_URL      = "https://uswapi2.sniffies.com/api/conversation/new"
-CONVLIST_URL  = "https://uswapi2.sniffies.com/api/conversations/more"
-IS_HUMAN_URL  = "https://uswapi.sniffies.com/aapi/isHuman"
+# Correct base URL — real app uses usw.api.sniffies.com (dot-separated, not uswapi)
+BASE_URL     = "https://usw.api.sniffies.com"
+REFRESH_URL  = f"{BASE_URL}/api/refresh"
+CONV_URL     = f"{BASE_URL}/api/conversation/new"
+CONVLIST_URL = f"{BASE_URL}/api/conversations/more"
 
 _local = threading.local()
 
@@ -36,69 +38,60 @@ def _session():
         _local.session = s
     return s
 
-import re as _re
-
-def _persist_cookies(resp):
-    """Persist all rotated cookies (access_token, AWSALBTG, __cf_bm) back to DB."""
+def _update_cookie_from_response(resp):
+    """Persist the rotated access_token back to DB.
+    Server delivers the new token in TWO places:
+      1. Set-Cookie header (standard)
+      2. mobile-cookie response header (JSON array) — android app reads this
+    We check both so the cookie stays valid across requests.
+    """
     old_cookie = db.get_config("cookie", "")
-    updated = old_cookie
-    for name in ("access_token", "AWSALBTG", "AWSALBTGCORS", "__cf_bm"):
-        val = resp.cookies.get(name)
-        if val:
-            if f"{name}=" in updated:
-                updated = _re.sub(rf'{name}=[^;]*', f'{name}={val}', updated)
-            else:
-                updated = updated.rstrip("; ") + f"; {name}={val}"
-    if updated != old_cookie:
-        db.set_config("cookie", updated)
 
-def _get(url: str, timeout: int = 15, webview: bool = False):
-    """GET request — used for isHuman and similar WebView endpoints."""
-    h = db.get_headers(webview=webview)
-    kwargs = dict(headers=h, timeout=timeout)
-    if _IMPERSONATE:
-        kwargs["impersonate"] = _IMPERSONATE
-    resp = _session().get(url, **kwargs)
-    _persist_cookies(resp)
-    return resp
+    # Try Set-Cookie first
+    new_token = resp.cookies.get("access_token")
 
-def _post(url: str, payload: dict, timeout: int = 15, webview: bool = False):
-    """POST request. Set webview=True for uswapi2 and /aapi/* endpoints."""
-    h = db.get_headers(webview=webview)
-    if not webview:
-        h["Content-Type"] = "application/json"
+    # FIX: also check the mobile-cookie header (JSON array of cookie objects)
+    if not new_token:
+        mobile_cookie_hdr = resp.headers.get("mobile-cookie", "")
+        if mobile_cookie_hdr:
+            try:
+                cookies_list = json.loads(mobile_cookie_hdr)
+                for entry in cookies_list:
+                    if "access_token" in entry and entry["access_token"] != "true":
+                        new_token = entry["access_token"]
+                        break
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+    if new_token:
+        updated = re.sub(r'access_token=[^;]*', f'access_token={new_token}', old_cookie)
+        if updated != old_cookie:
+            db.set_config("cookie", updated)
+
+def _post(url: str, payload: dict, timeout: int = 15, params: dict = None):
+    h = db.get_headers()
     kwargs = dict(data=json.dumps(payload), headers=h, timeout=timeout)
+    if params:
+        kwargs["params"] = params
     if _IMPERSONATE:
         kwargs["impersonate"] = _IMPERSONATE
     resp = _session().post(url, **kwargs)
-    _persist_cookies(resp)
+    _update_cookie_from_response(resp)
     return resp
 
-def call_is_human():
-    """
-    Call /aapi/isHuman to get the Cloudflare __cf_bm cookie.
-    The real app does this after authentication and before hitting
-    the conversation/refresh endpoints. Without __cf_bm, Cloudflare
-    starts blocking after a few requests.
-    """
-    try:
-        _get(IS_HUMAN_URL, webview=True)
-    except Exception:
-        pass  # non-fatal — best effort
-
-def _build_refresh_payload(lat: float, lng: float, radius: str) -> dict:
+def _build_refresh_payload(lat: float, lng: float, radius) -> dict:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     return {
-        "timeThreshold":   now,
+        "timeThreshold":    now,
         "physicalLocation": {"lat": lat, "lng": lng},
         "virtualLocation":  {"lat": lat, "lng": lng},
-        "placeRadius": radius,
+        "placeRadius":      str(radius),   # string, e.g. "11.7" — matches sniff exactly
         "currentConversationUserIds": [],
         "otherConversationUserIds":   [],
         "filters": {
             "BASIC_FILTERS": {
                 "GUYS_WITH_PHOTOS": db.get_config("filter_photos", "true") == "true",
-                "CONNECTED_NOW":    False,   # fetch all; we filter in-bot
+                "CONNECTED_NOW":    False,
             }
         },
         "privateExtendedProfile": {
@@ -125,7 +118,7 @@ def _build_refresh_payload(lat: float, lng: float, radius: str) -> dict:
                 "immunizations": [], "drugAbuse": [], "carrying": [],
             },
         },
-        "chatDataTimeThreshold": 1796313895491,
+        "chatDataTimeThreshold": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
 
 # ─── Public API ───────────────────────────────────────────────
@@ -135,13 +128,13 @@ def fetch_map_users(online_only: bool = False) -> list:
     if loc:
         lat, lng, radius = loc["lat"], loc["lng"], loc["radius"]
     else:
-        lat, lng, radius = 33.8599, -118.2383, "11.7"
+        lat, lng, radius = 33.8599, -118.2383, 20
 
     payload = _build_refresh_payload(lat, lng, radius)
-    # uswapi2.sniffies.com uses the WebView Chrome UA — Dalvik gets blocked
-    resp = _post(REFRESH_URL, payload, webview=True)
+    resp = _post(REFRESH_URL, payload)
     resp.raise_for_status()
-    visitors = resp.json().get("nearbyVisitors", {}).get("visitors", [])
+    data = resp.json()
+    visitors = data.get("nearbyVisitors", {}).get("visitors", [])
     if online_only:
         visitors = [v for v in visitors if v.get("data", {}).get("isBroadcasting", False)]
     return visitors
@@ -155,8 +148,7 @@ def fetch_conversations() -> list:
 
     for _ in range(20):  # max pages
         payload = {"earliestLoadedConversationTimestamp": earliest}
-        # uswapi2.sniffies.com requires WebView UA
-        resp = _post(CONVLIST_URL, payload, webview=True)
+        resp = _post(CONVLIST_URL, payload)
         resp.raise_for_status()
         convos = resp.json().get("conversations", [])
         if not convos:
@@ -201,8 +193,7 @@ def send_to_user(uid: str, message: str) -> tuple[bool, str]:
         "body":              message,
         "forcePhoneMessage": False,
     }
-    # CONV_URL is on uswapi2 — requires WebView UA
-    resp = _post(CONV_URL, payload, webview=True)
+    resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
         return True, ""
     return False, f"HTTP {resp.status_code}"
@@ -217,8 +208,7 @@ def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str
         "body":              message,
         "forcePhoneMessage": False,
     }
-    # CONV_URL is on uswapi2 — requires WebView UA
-    resp = _post(CONV_URL, payload, webview=True)
+    resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
         return True, ""
     return False, f"HTTP {resp.status_code}"
