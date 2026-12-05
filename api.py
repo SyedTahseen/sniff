@@ -4,6 +4,7 @@ Uses curl_cffi to impersonate Chrome TLS fingerprint (avoids Cloudflare blocks).
 """
 
 import json
+import logging
 import re
 import threading
 import time
@@ -17,6 +18,8 @@ except ImportError:
     _IMPERSONATE = None
 
 import db
+
+log = logging.getLogger("sniffies.api")
 
 # Two different subdomains — confirmed from raw bot sniff:
 # refresh uses usw.api.sniffies.com, messaging uses uswapi2.sniffies.com
@@ -50,7 +53,7 @@ def _update_cookie_from_response(resp):
     # Try Set-Cookie first
     new_token = resp.cookies.get("access_token")
 
-    # FIX: also check the mobile-cookie header (JSON array of cookie objects)
+    # Also check the mobile-cookie header (JSON array of cookie objects)
     if not new_token:
         mobile_cookie_hdr = resp.headers.get("mobile-cookie", "")
         if mobile_cookie_hdr:
@@ -67,6 +70,7 @@ def _update_cookie_from_response(resp):
         updated = re.sub(r'access_token=[^;]*', f'access_token={new_token}', old_cookie)
         if updated != old_cookie:
             db.set_config("cookie", updated)
+            log.debug("access_token rotated and saved")
 
 def _post(url: str, payload: dict, timeout: int = 15, params: dict = None):
     h = db.get_headers()
@@ -75,7 +79,22 @@ def _post(url: str, payload: dict, timeout: int = 15, params: dict = None):
         kwargs["params"] = params
     if _IMPERSONATE:
         kwargs["impersonate"] = _IMPERSONATE
-    resp = _session().post(url, **kwargs)
+
+    log.debug("POST %s  payload_keys=%s", url, list(payload.keys()))
+    try:
+        resp = _session().post(url, **kwargs)
+    except Exception as exc:
+        log.error("POST %s  FAILED — %s: %s", url, type(exc).__name__, exc)
+        raise
+
+    log.debug("POST %s  → HTTP %s  (%.2fs)", url, resp.status_code,
+              getattr(resp, "elapsed", None) and resp.elapsed.total_seconds() or 0)
+
+    if resp.status_code >= 400:
+        # Log the full error body so we can see exactly what the server says
+        log.warning("POST %s  → HTTP %s\n  Response body: %s",
+                    url, resp.status_code, resp.text[:500])
+
     _update_cookie_from_response(resp)
     return resp
 
@@ -127,16 +146,21 @@ def fetch_map_users(online_only: bool = False) -> list:
     loc = db.location_get_active()
     if loc:
         lat, lng, radius = loc["lat"], loc["lng"], loc["radius"]
+        log.debug("fetch_map_users: location=%s lat=%.4f lng=%.4f radius=%s",
+                  loc.get("name"), lat, lng, radius)
     else:
         lat, lng, radius = 33.8599, -118.2383, 20
+        log.warning("fetch_map_users: no active location saved — using default LA coords")
 
     payload = _build_refresh_payload(lat, lng, radius)
     resp = _post(REFRESH_URL, payload)
     resp.raise_for_status()
     data = resp.json()
     visitors = data.get("nearbyVisitors", {}).get("visitors", [])
+    log.debug("fetch_map_users: got %d total visitors", len(visitors))
     if online_only:
         visitors = [v for v in visitors if v.get("data", {}).get("isBroadcasting", False)]
+        log.debug("fetch_map_users: %d visitors online (isBroadcasting)", len(visitors))
     return visitors
 
 def fetch_conversations() -> list:
@@ -145,12 +169,14 @@ def fetch_conversations() -> list:
     my_id    = db.get_config("my_user_id", "")
     earliest = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     all_convos: list = []
+    log.debug("fetch_conversations: my_id=%s", my_id)
 
-    for _ in range(20):  # max pages
+    for page in range(20):  # max pages
         payload = {"earliestLoadedConversationTimestamp": earliest}
         resp = _post(CONVLIST_URL, payload)
         resp.raise_for_status()
         convos = resp.json().get("conversations", [])
+        log.debug("fetch_conversations: page %d → %d conversations", page, len(convos))
         if not convos:
             break
         all_convos.extend(convos)
@@ -159,6 +185,7 @@ def fetch_conversations() -> list:
             break
         time.sleep(0.5)
 
+    log.debug("fetch_conversations: %d total before filtering", len(all_convos))
     result = []
     for c in all_convos:
         # Skip if we sent the last message (they haven't replied yet)
@@ -170,9 +197,7 @@ def fetch_conversations() -> list:
         if c.get("isSpam") or c.get("isDenied"):
             continue
 
-        # FIX: skip conversations the partner already deleted.
-        # deletedConversationMarker is a list of {user, date} objects.
-        # If any entry belongs to someone other than us, they deleted it.
+        # Skip conversations the partner already deleted.
         deleted_markers = c.get("deletedConversationMarker") or []
         if any(m.get("user", "") != my_id for m in deleted_markers):
             continue
@@ -181,10 +206,13 @@ def fetch_conversations() -> list:
         if partner:
             c["_partner"] = partner
             result.append(c)
+
+    log.debug("fetch_conversations: %d actionable conversations after filtering", len(result))
     return result
 
 def send_to_user(uid: str, message: str) -> tuple[bool, str]:
     """Open a new conversation and send a message."""
+    log.debug("send_to_user: uid=%s msg_len=%d", uid, len(message))
     payload = {
         "userIdTo":          uid,
         "global":            False,
@@ -195,11 +223,16 @@ def send_to_user(uid: str, message: str) -> tuple[bool, str]:
     }
     resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
+        log.debug("send_to_user: OK uid=%s", uid)
         return True, ""
+    log.warning("send_to_user: FAILED uid=%s status=%s body=%s",
+                uid, resp.status_code, resp.text[:200])
     return False, f"HTTP {resp.status_code}"
 
 def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str]:
     """Reply into an existing conversation thread."""
+    log.debug("send_to_conv: conv_id=%s partner_id=%s msg_len=%d",
+              conv_id, partner_id, len(message))
     payload = {
         "userIdTo":          partner_id,
         "global":            False,
@@ -210,5 +243,8 @@ def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str
     }
     resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
+        log.debug("send_to_conv: OK conv_id=%s", conv_id)
         return True, ""
+    log.warning("send_to_conv: FAILED conv_id=%s status=%s body=%s",
+                conv_id, resp.status_code, resp.text[:200])
     return False, f"HTTP {resp.status_code}"
