@@ -40,11 +40,21 @@ def _post(url: str, payload: dict, timeout: int = 15):
     kwargs = dict(data=json.dumps(payload), headers=h, timeout=timeout)
     if _IMPERSONATE:
         kwargs["impersonate"] = _IMPERSONATE
-    return _session().post(url, **kwargs)
+    resp = _session().post(url, **kwargs)
+    # FIX: persist the rotated access_token cookie back to DB so it
+    # stays valid across bot restarts (server rotates it every request).
+    new_token = resp.cookies.get("access_token")
+    if new_token:
+        old_cookie = db.get_config("cookie", "")
+        # Replace the access_token= segment inside the full cookie string
+        import re
+        updated = re.sub(r'access_token=[^;]*', f'access_token={new_token}', old_cookie)
+        if updated != old_cookie:
+            db.set_config("cookie", updated)
+    return resp
 
 def _build_refresh_payload(lat: float, lng: float, radius: str) -> dict:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-    my_user_id = db.get_config("my_user_id", "")
     return {
         "timeThreshold":   now,
         "physicalLocation": {"lat": lat, "lng": lng},
@@ -103,7 +113,8 @@ def fetch_map_users(online_only: bool = False) -> list:
     return visitors
 
 def fetch_conversations() -> list:
-    """Pages through /api/conversations/more. Returns all conversations."""
+    """Pages through /api/conversations/more. Returns conversations where
+    the other person replied last, excluding spam/denied/deleted threads."""
     my_id    = db.get_config("my_user_id", "")
     earliest = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     all_convos: list = []
@@ -121,14 +132,24 @@ def fetch_conversations() -> list:
             break
         time.sleep(0.5)
 
-    # Return only conversations where the other person replied last
     result = []
     for c in all_convos:
+        # Skip if we sent the last message (they haven't replied yet)
         last = c.get("lastSentMessage") or {}
         if last.get("author", "") == my_id:
             continue
+
+        # Skip spam / denied
         if c.get("isSpam") or c.get("isDenied"):
             continue
+
+        # FIX: skip conversations the partner already deleted.
+        # deletedConversationMarker is a list of {user, date} objects.
+        # If any entry belongs to someone other than us, they deleted it.
+        deleted_markers = c.get("deletedConversationMarker") or []
+        if any(m.get("user", "") != my_id for m in deleted_markers):
+            continue
+
         partner = next((p for p in c.get("participants", []) if p != my_id), None)
         if partner:
             c["_partner"] = partner
