@@ -1123,9 +1123,33 @@ async def on_startup():
         BotCommand(command="cancel",   description="Cancel current action"),
     ])
 
+async def _refresh_cf_bm():
+    """
+    Periodically call /aapi/isHuman to keep the __cf_bm Cloudflare cookie fresh.
+    The real Sniffies app hits this endpoint on session start and the cookie expires
+    in ~30 minutes. Without it, Cloudflare blocks the bot after a few requests.
+    """
+    import asyncio as _asyncio
+    loop = _asyncio.get_event_loop()
+    while True:
+        try:
+            await loop.run_in_executor(None, api.call_is_human)
+        except Exception:
+            pass
+        await _asyncio.sleep(20 * 60)  # refresh every 20 minutes
+
 async def main():
     db.init()
+    # Warm up the __cf_bm cookie immediately before anything else
+    import asyncio as _asyncio
+    loop = _asyncio.get_event_loop()
+    try:
+        await loop.run_in_executor(None, api.call_is_human)
+    except Exception:
+        pass
     await on_startup()
+    # Keep __cf_bm fresh in the background
+    _asyncio.create_task(_refresh_cf_bm())
     await dp.start_polling(bot)
 
 if __name__ == "__main__":

@@ -17,9 +17,10 @@ except ImportError:
 
 import db
 
-REFRESH_URL  = "https://uswapi2.sniffies.com/api/refresh"
-CONV_URL     = "https://uswapi2.sniffies.com/api/conversation/new"
-CONVLIST_URL = "https://uswapi2.sniffies.com/api/conversations/more"
+REFRESH_URL   = "https://uswapi2.sniffies.com/api/refresh"
+CONV_URL      = "https://uswapi2.sniffies.com/api/conversation/new"
+CONVLIST_URL  = "https://uswapi2.sniffies.com/api/conversations/more"
+IS_HUMAN_URL  = "https://uswapi.sniffies.com/aapi/isHuman"
 
 _local = threading.local()
 
@@ -35,23 +36,55 @@ def _session():
         _local.session = s
     return s
 
-def _post(url: str, payload: dict, timeout: int = 15):
-    h = db.get_headers()
+import re as _re
+
+def _persist_cookies(resp):
+    """Persist all rotated cookies (access_token, AWSALBTG, __cf_bm) back to DB."""
+    old_cookie = db.get_config("cookie", "")
+    updated = old_cookie
+    for name in ("access_token", "AWSALBTG", "AWSALBTGCORS", "__cf_bm"):
+        val = resp.cookies.get(name)
+        if val:
+            if f"{name}=" in updated:
+                updated = _re.sub(rf'{name}=[^;]*', f'{name}={val}', updated)
+            else:
+                updated = updated.rstrip("; ") + f"; {name}={val}"
+    if updated != old_cookie:
+        db.set_config("cookie", updated)
+
+def _get(url: str, timeout: int = 15, webview: bool = False):
+    """GET request — used for isHuman and similar WebView endpoints."""
+    h = db.get_headers(webview=webview)
+    kwargs = dict(headers=h, timeout=timeout)
+    if _IMPERSONATE:
+        kwargs["impersonate"] = _IMPERSONATE
+    resp = _session().get(url, **kwargs)
+    _persist_cookies(resp)
+    return resp
+
+def _post(url: str, payload: dict, timeout: int = 15, webview: bool = False):
+    """POST request. Set webview=True for uswapi2 and /aapi/* endpoints."""
+    h = db.get_headers(webview=webview)
+    if not webview:
+        h["Content-Type"] = "application/json"
     kwargs = dict(data=json.dumps(payload), headers=h, timeout=timeout)
     if _IMPERSONATE:
         kwargs["impersonate"] = _IMPERSONATE
     resp = _session().post(url, **kwargs)
-    # FIX: persist the rotated access_token cookie back to DB so it
-    # stays valid across bot restarts (server rotates it every request).
-    new_token = resp.cookies.get("access_token")
-    if new_token:
-        old_cookie = db.get_config("cookie", "")
-        # Replace the access_token= segment inside the full cookie string
-        import re
-        updated = re.sub(r'access_token=[^;]*', f'access_token={new_token}', old_cookie)
-        if updated != old_cookie:
-            db.set_config("cookie", updated)
+    _persist_cookies(resp)
     return resp
+
+def call_is_human():
+    """
+    Call /aapi/isHuman to get the Cloudflare __cf_bm cookie.
+    The real app does this after authentication and before hitting
+    the conversation/refresh endpoints. Without __cf_bm, Cloudflare
+    starts blocking after a few requests.
+    """
+    try:
+        _get(IS_HUMAN_URL, webview=True)
+    except Exception:
+        pass  # non-fatal — best effort
 
 def _build_refresh_payload(lat: float, lng: float, radius: str) -> dict:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -105,7 +138,8 @@ def fetch_map_users(online_only: bool = False) -> list:
         lat, lng, radius = 33.8599, -118.2383, "11.7"
 
     payload = _build_refresh_payload(lat, lng, radius)
-    resp = _post(REFRESH_URL, payload)
+    # uswapi2.sniffies.com uses the WebView Chrome UA — Dalvik gets blocked
+    resp = _post(REFRESH_URL, payload, webview=True)
     resp.raise_for_status()
     visitors = resp.json().get("nearbyVisitors", {}).get("visitors", [])
     if online_only:
@@ -121,7 +155,8 @@ def fetch_conversations() -> list:
 
     for _ in range(20):  # max pages
         payload = {"earliestLoadedConversationTimestamp": earliest}
-        resp = _post(CONVLIST_URL, payload)
+        # uswapi2.sniffies.com requires WebView UA
+        resp = _post(CONVLIST_URL, payload, webview=True)
         resp.raise_for_status()
         convos = resp.json().get("conversations", [])
         if not convos:
@@ -166,7 +201,8 @@ def send_to_user(uid: str, message: str) -> tuple[bool, str]:
         "body":              message,
         "forcePhoneMessage": False,
     }
-    resp = _post(CONV_URL, payload)
+    # CONV_URL is on uswapi2 — requires WebView UA
+    resp = _post(CONV_URL, payload, webview=True)
     if resp.status_code in (200, 201):
         return True, ""
     return False, f"HTTP {resp.status_code}"
@@ -181,7 +217,8 @@ def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str
         "body":              message,
         "forcePhoneMessage": False,
     }
-    resp = _post(CONV_URL, payload)
+    # CONV_URL is on uswapi2 — requires WebView UA
+    resp = _post(CONV_URL, payload, webview=True)
     if resp.status_code in (200, 201):
         return True, ""
     return False, f"HTTP {resp.status_code}"
