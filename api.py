@@ -21,27 +21,12 @@ import db
 
 log = logging.getLogger("sniffies.api")
 
-# Two different subdomains — confirmed from raw bot sniff:
-# refresh uses usw.api.sniffies.com, messaging uses uswapi2.sniffies.com
 REFRESH_URL     = "https://usw.api.sniffies.com/api/refresh"
 CONV_URL        = "https://uswapi2.sniffies.com/api/conversation/new"
 CONVLIST_URL    = "https://uswapi2.sniffies.com/api/conversations/more"
 UPDATE_TIME_URL = "https://uswapi2.sniffies.com/api/visitor/current/updatedTime"
 
 _local = threading.local()
-
-# Cookies that Cloudflare / AWS / Sniffies rotate on every response.
-# We must capture and persist ALL of them — not just access_token.
-# __cf_bm expires in ~30 min; ignoring it is what causes the crash at msg 6-7.
-_ROTATING_COOKIES = {
-    "__cf_bm",        # Cloudflare Bot Management — SHORT-LIVED (~30 min), the main culprit
-    "_cfuvid",        # Cloudflare per-user fingerprint
-    "AWSALBTG",       # AWS load-balancer stickiness
-    "AWSALBTGCORS",   # Same, CORS variant
-    "access_token",   # Sniffies JWT (rotated on every request)
-    "session_id",     # Sniffies session
-    "access_token_set",
-}
 
 def _session():
     s = getattr(_local, "session", None)
@@ -55,26 +40,74 @@ def _session():
         _local.session = s
     return s
 
+# ---------------------------------------------------------------------------
+# Cookie rotation — the previous bug
+# ---------------------------------------------------------------------------
+# PROBLEM 1: resp.cookies and resp.headers.get("set-cookie") only return ONE
+#   Set-Cookie header.  The server sends a SEPARATE Set-Cookie line for every
+#   cookie (__cf_bm, AWSALBTG, access_token …).  Calling .get() silently
+#   dropped all but the first.
+#
+# PROBLEM 2: We only looked for "access_token" in the mobile-cookie JSON, so
+#   __cf_bm was never captured at all.
+#
+# FIX: iterate resp.raw_headers (list of (bytes,bytes) tuples in curl_cffi,
+#   or resp.headers.items() for requests) to collect EVERY Set-Cookie header,
+#   then parse name=value from the first segment of each one.
+# ---------------------------------------------------------------------------
+
+def _collect_set_cookies(resp) -> dict:
+    """
+    Return {name: value} for every Set-Cookie header in the response.
+    Works with both curl_cffi and plain requests.
+    """
+    set_cookie_lines = []
+
+    # curl_cffi exposes raw_headers as list[(bytes, bytes)]
+    if hasattr(resp, "raw_headers"):
+        for k, v in resp.raw_headers:
+            if k.lower() == b"set-cookie":
+                set_cookie_lines.append(v.decode("latin-1", errors="replace"))
+    else:
+        # requests / httpx: headers is a case-insensitive multi-dict
+        # .items() yields duplicates for repeated headers
+        for k, v in resp.headers.items():
+            if k.lower() == "set-cookie":
+                set_cookie_lines.append(v)
+
+    result = {}
+    for line in set_cookie_lines:
+        # "name=value; Path=/; HttpOnly; ..."  → take only "name=value"
+        first = line.split(";")[0].strip()
+        if "=" in first:
+            name, val = first.split("=", 1)
+            result[name.strip()] = val.strip()
+
+    log.debug("Set-Cookie headers received: %s", list(result.keys()))
+    return result
+
+
 def _update_cookie_from_response(resp):
     """
-    Persist ALL rotating cookies back to DB after every response.
+    Persist all rotating cookies back to the DB string after every response.
 
-    Previously only access_token was updated — meaning __cf_bm (Cloudflare Bot
-    Management, TTL ~30 min) was never refreshed.  After 6-7 messages Cloudflare
-    would see the stale __cf_bm and start blocking requests.
-
-    Now we capture every cookie in _ROTATING_COOKIES from both Set-Cookie and
-    the proprietary mobile-cookie header.
+    Previously only access_token was updated via resp.cookies.get() — which
+    also only ever returned ONE header.  __cf_bm (Cloudflare Bot Management,
+    TTL ≈30 min) was never captured, causing Cloudflare to block the session
+    after 6-7 messages.
     """
     old_cookie = db.get_config("cookie", "")
     updated    = old_cookie
+    rotated    = []
 
-    # --- 1. Standard Set-Cookie (curl_cffi / requests populate resp.cookies) ---
-    rotated = []
-    for name in _ROTATING_COOKIES:
-        new_val = resp.cookies.get(name)
-        if not new_val:
+    # --- 1. Parse every Set-Cookie header ----------------------------------
+    new_cookies = _collect_set_cookies(resp)
+
+    for name, new_val in new_cookies.items():
+        if not new_val or new_val == "true" and name == "access_token":
             continue
+        # Replace existing value or append
+        # Use word-boundary on the LEFT only: AWSALBTG must not match inside AWSALBTGCORS
         pattern = rf'(?<![A-Za-z0-9_]){re.escape(name)}=[^;]*'
         if re.search(pattern, updated):
             updated = re.sub(pattern, f"{name}={new_val}", updated)
@@ -82,46 +115,54 @@ def _update_cookie_from_response(resp):
             updated = updated.rstrip("; ") + f"; {name}={new_val}"
         rotated.append(name)
 
-    # --- 2. mobile-cookie header (JSON array) — Sniffies Android quirk ---
-    # The server sends new access_token here even when Set-Cookie is absent.
-    mobile_cookie_hdr = resp.headers.get("mobile-cookie", "")
-    if mobile_cookie_hdr:
+    # --- 2. mobile-cookie header (Sniffies Android quirk) ------------------
+    # JSON array of {cookie_name: value, Domain:…} objects.
+    # Captures access_token when the server omits a standard Set-Cookie for it.
+    mobile_hdr = resp.headers.get("mobile-cookie", "")
+    if mobile_hdr:
         try:
-            cookies_list = json.loads(mobile_cookie_hdr)
-            for entry in cookies_list:
-                for name in _ROTATING_COOKIES:
-                    val = entry.get(name)
-                    if val and val != "true":
-                        pattern = rf'(?<![A-Za-z0-9_]){re.escape(name)}=[^;]*'
-                        if re.search(pattern, updated):
-                            updated = re.sub(pattern, f"{name}={val}", updated)
-                        else:
-                            updated = updated.rstrip("; ") + f"; {name}={val}"
-                        if name not in rotated:
-                            rotated.append(name)
+            entries = json.loads(mobile_hdr)
+            for entry in entries:
+                for name, val in entry.items():
+                    if name in ("Domain", "Path", "Expires") or not val or val == "true":
+                        continue
+                    pattern = rf'(?<![A-Za-z0-9_]){re.escape(name)}=[^;]*'
+                    if re.search(pattern, updated):
+                        updated = re.sub(pattern, f"{name}={val}", updated)
+                    else:
+                        updated = updated.rstrip("; ") + f"; {name}={val}"
+                    if name not in rotated:
+                        rotated.append(name)
         except (json.JSONDecodeError, TypeError) as e:
             log.debug("mobile-cookie parse error: %s", e)
 
     if updated != old_cookie:
         db.set_config("cookie", updated)
-        log.debug("🍪 Cookies rotated: %s", ", ".join(rotated))
+        log.debug("🍪  Rotated: %s", ", ".join(rotated))
     else:
-        log.debug("🍪 No new cookies in response")
+        log.debug("🍪  No new cookies in this response")
+
 
 def _post(url: str, payload: dict, timeout: int = 15, params: dict = None):
     h = db.get_headers()
+
+    # Log __cf_bm age hint (first 20 chars contain the timestamp)
+    cookie_str = h.get("Cookie", "")
+    cf_bm_match = re.search(r'__cf_bm=([^;]{0,60})', cookie_str)
+    log.debug("→ POST %s  __cf_bm_prefix=%s",
+              url, cf_bm_match.group(1)[:30] if cf_bm_match else "MISSING")
+
     kwargs = dict(data=json.dumps(payload), headers=h, timeout=timeout)
     if params:
         kwargs["params"] = params
     if _IMPERSONATE:
         kwargs["impersonate"] = _IMPERSONATE
 
-    log.debug("→ POST %s  keys=%s", url, list(payload.keys()))
     t0 = time.monotonic()
     try:
         resp = _session().post(url, **kwargs)
     except Exception as exc:
-        log.error("✗ POST %s  FAILED — %s: %s", url, type(exc).__name__, exc)
+        log.error("✗ POST %s  %s: %s", url, type(exc).__name__, exc)
         raise
 
     elapsed = time.monotonic() - t0
@@ -130,15 +171,16 @@ def _post(url: str, payload: dict, timeout: int = 15, params: dict = None):
     if resp.status_code >= 400:
         log.warning(
             "✗ POST %s  HTTP %s\n"
-            "  Cookie (first 120): %s\n"
-            "  Response body:      %s",
+            "  __cf_bm sent:  %s\n"
+            "  Response body: %s",
             url, resp.status_code,
-            h.get("Cookie", "")[:120],
-            resp.text[:500],
+            cf_bm_match.group(1)[:60] if cf_bm_match else "MISSING",
+            resp.text[:600],
         )
 
     _update_cookie_from_response(resp)
     return resp
+
 
 def _put(url: str, payload: dict, timeout: int = 15):
     h = db.get_headers()
@@ -151,7 +193,7 @@ def _put(url: str, payload: dict, timeout: int = 15):
     try:
         resp = _session().put(url, **kwargs)
     except Exception as exc:
-        log.error("✗ PUT %s  FAILED — %s: %s", url, type(exc).__name__, exc)
+        log.error("✗ PUT %s  %s: %s", url, type(exc).__name__, exc)
         raise
 
     elapsed = time.monotonic() - t0
@@ -162,6 +204,7 @@ def _put(url: str, payload: dict, timeout: int = 15):
 
     _update_cookie_from_response(resp)
     return resp
+
 
 def _build_refresh_payload(lat: float, lng: float, radius) -> dict:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -205,26 +248,23 @@ def _build_refresh_payload(lat: float, lng: float, radius) -> dict:
         "chatDataTimeThreshold": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
 
+
 # ─── Public API ───────────────────────────────────────────────
 
 def update_presence() -> bool:
     """
-    PUT /api/visitor/current/updatedTime — keeps the session marked 'online'.
-    Call every ~2 minutes during a broadcast or the server may invalidate the
-    session mid-run.  Also refreshes __cf_bm as a side-effect.
-    Returns True on success.
+    PUT /api/visitor/current/updatedTime — keeps session online AND
+    refreshes __cf_bm as a side-effect every 90 s during a broadcast.
     """
     try:
         resp = _put(UPDATE_TIME_URL, {})
         ok = resp.status_code < 400
-        if ok:
-            log.debug("✓ presence updated")
-        else:
-            log.warning("✗ presence update failed: HTTP %s  %s", resp.status_code, resp.text[:200])
+        log.debug("%s presence ping", "✓" if ok else "✗")
         return ok
     except Exception as e:
-        log.warning("✗ presence update exception: %s", e)
+        log.warning("✗ presence ping failed: %s", e)
         return False
+
 
 def fetch_map_users(online_only: bool = False) -> list:
     loc = db.location_get_active()
@@ -234,33 +274,31 @@ def fetch_map_users(online_only: bool = False) -> list:
                   loc.get("name"), lat, lng, radius)
     else:
         lat, lng, radius = 33.8599, -118.2383, 20
-        log.warning("fetch_map_users: no active location saved — using default LA coords")
+        log.warning("fetch_map_users: no active location — using default LA coords")
 
     payload = _build_refresh_payload(lat, lng, radius)
     resp = _post(REFRESH_URL, payload)
     resp.raise_for_status()
-    data = resp.json()
+    data     = resp.json()
     visitors = data.get("nearbyVisitors", {}).get("visitors", [])
-    log.debug("fetch_map_users: got %d total visitors", len(visitors))
+    log.debug("fetch_map_users: got %d visitors total", len(visitors))
     if online_only:
         visitors = [v for v in visitors if v.get("data", {}).get("isBroadcasting", False)]
-        log.debug("fetch_map_users: %d visitors online (isBroadcasting)", len(visitors))
+        log.debug("fetch_map_users: %d online (isBroadcasting)", len(visitors))
     return visitors
 
+
 def fetch_conversations() -> list:
-    """Pages through /api/conversations/more. Returns conversations where
-    the other person replied last, excluding spam/denied/deleted threads."""
     my_id    = db.get_config("my_user_id", "")
     earliest = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
     all_convos: list = []
-    log.debug("fetch_conversations: my_id=%s", my_id)
 
     for page in range(20):
         payload = {"earliestLoadedConversationTimestamp": earliest}
-        resp = _post(CONVLIST_URL, payload)
+        resp    = _post(CONVLIST_URL, payload)
         resp.raise_for_status()
-        convos = resp.json().get("conversations", [])
-        log.debug("fetch_conversations: page %d → %d conversations", page, len(convos))
+        convos  = resp.json().get("conversations", [])
+        log.debug("fetch_conversations page %d: %d convos", page, len(convos))
         if not convos:
             break
         all_convos.extend(convos)
@@ -269,7 +307,6 @@ def fetch_conversations() -> list:
             break
         time.sleep(0.5)
 
-    log.debug("fetch_conversations: %d total before filtering", len(all_convos))
     result = []
     for c in all_convos:
         last = c.get("lastSentMessage") or {}
@@ -285,12 +322,11 @@ def fetch_conversations() -> list:
             c["_partner"] = partner
             result.append(c)
 
-    log.debug("fetch_conversations: %d actionable conversations after filtering", len(result))
+    log.debug("fetch_conversations: %d actionable after filter", len(result))
     return result
 
+
 def send_to_user(uid: str, message: str) -> tuple[bool, str]:
-    """Open a new conversation and send a message."""
-    log.debug("send_to_user: uid=%s msg_len=%d", uid, len(message))
     payload = {
         "userIdTo":          uid,
         "global":            False,
@@ -301,16 +337,14 @@ def send_to_user(uid: str, message: str) -> tuple[bool, str]:
     }
     resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
-        log.debug("✓ send_to_user: OK uid=%s", uid)
+        log.debug("✓ send_to_user uid=%s", uid)
         return True, ""
     body = resp.text[:300]
-    log.warning("✗ send_to_user: FAILED uid=%s status=%s body=%s", uid, resp.status_code, body)
+    log.warning("✗ send_to_user uid=%s  status=%s  body=%s", uid, resp.status_code, body)
     return False, f"HTTP {resp.status_code}: {body}"
 
+
 def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str]:
-    """Reply into an existing conversation thread."""
-    log.debug("send_to_conv: conv_id=%s partner_id=%s msg_len=%d",
-              conv_id, partner_id, len(message))
     payload = {
         "userIdTo":          partner_id,
         "global":            False,
@@ -321,9 +355,8 @@ def send_to_conv(conv_id: str, partner_id: str, message: str) -> tuple[bool, str
     }
     resp = _post(CONV_URL, payload)
     if resp.status_code in (200, 201):
-        log.debug("✓ send_to_conv: OK conv_id=%s", conv_id)
+        log.debug("✓ send_to_conv conv=%s", conv_id)
         return True, ""
     body = resp.text[:300]
-    log.warning("✗ send_to_conv: FAILED conv_id=%s status=%s body=%s",
-                conv_id, resp.status_code, body)
+    log.warning("✗ send_to_conv conv=%s  status=%s  body=%s", conv_id, resp.status_code, body)
     return False, f"HTTP {resp.status_code}: {body}"
