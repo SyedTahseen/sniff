@@ -55,17 +55,32 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 if not BOT_TOKEN:
     raise ValueError("BOT_TOKEN is not set. Copy .env.example → .env and set it.")
 
-logging.basicConfig(
-    level=logging.DEBUG,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    datefmt="%H:%M:%S",
-)
+import logging.handlers as _lh
+
+_fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s", "%H:%M:%S")
+
+# Console — always show DEBUG so you can see cookie rotations live
+_ch = logging.StreamHandler()
+_ch.setLevel(logging.DEBUG)
+_ch.setFormatter(_fmt)
+
+# Rotating file — keeps last 3 × 2 MB of logs on disk for post-mortem debugging
+_fh = _lh.RotatingFileHandler("sniffies_debug.log", maxBytes=2*1024*1024, backupCount=3, encoding="utf-8")
+_fh.setLevel(logging.DEBUG)
+_fh.setFormatter(_fmt)
+
+_root = logging.getLogger()
+_root.setLevel(logging.DEBUG)
+_root.addHandler(_ch)
+_root.addHandler(_fh)
+
 # Keep third-party noise at INFO — only our own loggers go to DEBUG
 logging.getLogger("aiogram").setLevel(logging.INFO)
 logging.getLogger("asyncio").setLevel(logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("curl_cffi").setLevel(logging.WARNING)
 log = logging.getLogger("sniffies")
+log.info("=== Bot starting — debug log: sniffies_debug.log ===")
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp  = Dispatcher(storage=MemoryStorage())
@@ -728,9 +743,9 @@ def _errors_text(errors: Counter) -> str:
     if not errors:
         return ""
     top = "\n".join(
-        f"• <code>{esc(str(k))[:80]}</code> ×{v}" for k, v in errors.most_common(3)
+        f"• <code>{esc(str(k))[:120]}</code> ×{v}" for k, v in errors.most_common(5)
     )
-    return f"\n\n<b>Top failure reasons</b>\n{top}"
+    return f"\n\n<b>Top failure reasons (see sniffies_debug.log for full details)</b>\n{top}"
 
 def _call(fn, *args) -> tuple[bool, str]:
     try:
@@ -791,7 +806,23 @@ async def _run_broadcast(
             if speed > 0 and not queue.empty():
                 await asyncio.sleep(speed)
 
-    await asyncio.gather(*(worker() for _ in range(min(CONCURRENCY, total))))
+    async def presence_heartbeat():
+        """
+        Keep the Sniffies session alive AND refresh __cf_bm every 90 seconds.
+        Without this, Cloudflare's __cf_bm cookie (TTL ~30 min) goes stale and
+        the server starts rejecting requests mid-broadcast.
+        """
+        while not cancel_flags.get(user_id):
+            await asyncio.sleep(90)
+            if cancel_flags.get(user_id):
+                break
+            log.debug("presence heartbeat firing…")
+            await loop.run_in_executor(executor, api.update_presence)
+
+    await asyncio.gather(
+        presence_heartbeat(),
+        *(worker() for _ in range(min(CONCURRENCY, total))),
+    )
     return {
         **st,
         "errors":    errors,
