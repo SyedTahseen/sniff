@@ -288,16 +288,27 @@ async def cfg_start(cb: CallbackQuery, state: FSMContext):
 
 @dp.message(Cfg.cookie, *TXT)
 async def cfg_cookie(msg: Message, state: FSMContext):
-    db.set_config("cookie", msg.text.strip())
-    await drop(msg)
-    await state.set_state(Cfg.user_id)
-    await refresh(
-        state, msg,
-        title(I_KEY, "Credentials", "step 2/2")
-        + f"{I_OK} Cookie saved.\n\nNow paste your <b>Sniffies User ID</b>.\n"
-        + "<i>It's the value after <code>id=</code> in your cookie, e.g. <code>6b10b5ed0f3b2308812baa89</code></i>",
-        kb_prompt("cfg:menu"),
-    )
+    import re
+    cookie = msg.text.strip()
+    db.set_config("cookie", cookie)
+    # Auto-extract user ID from id= field inside the cookie — no need to ask
+    m = re.search(r'(?:^|;\s*)id=([a-f0-9]+)', cookie)
+    if m:
+        db.set_config("my_user_id", m.group(1))
+        await drop(msg)
+        await state.set_state(None)
+        await refresh(state, msg, creds_text(f"{I_OK} Credentials saved. User ID auto-detected: <code>{m.group(1)}</code>"), kb_creds())
+    else:
+        # Couldn't find id= in cookie, fall back to asking manually
+        await drop(msg)
+        await state.set_state(Cfg.user_id)
+        await refresh(
+            state, msg,
+            title(I_KEY, "Credentials", "step 2/2")
+            + f"{I_OK} Cookie saved.\n\nCouldn't auto-detect your user ID. Please paste it manually.\n"
+            + "<i>It's the value after <code>id=</code> in your cookie, e.g. <code>6b10b5ed0f3b2308812baa89</code></i>",
+            kb_prompt("cfg:menu"),
+        )
 
 @dp.message(Cfg.user_id, *TXT)
 async def cfg_user_id(msg: Message, state: FSMContext):
